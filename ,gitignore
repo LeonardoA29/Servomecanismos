@@ -1,0 +1,25 @@
+## --- Guardados automáticos del editor de MATLAB ---
+*.asv
+*.m~
+*.autosave
+
+## --- Archivos binarios compilados (MEX) ---
+# Se compilan por plataforma (Windows, Mac, Linux), no se deben subir
+*.mex*
+
+## --- Archivos empaquetados e instaladores de Apps ---
+*.mlappinstall
+*.mltbx
+*.ctf
+
+## --- Carpetas de generación de código y caché ---
+slprj/
+sccprj/
+codegen/
+*.slxc
+
+## --- Carpetas de búsqueda de ayuda generadas ---
+helpsearch*/
+
+## --- Archivo de almacenamiento en la nube de MATLAB Drive ---
+.MATLABDriveTag
