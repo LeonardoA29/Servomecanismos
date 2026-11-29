@@ -59,16 +59,30 @@ int M2_HB = 8;  // fase B
 volatile long pM1 = 0;
 volatile long pM2 = 0;
 
-// Pulsos por revolucion del eje de salida
-const float PPR_M1 = 6324.0;
-const float PPR_M2 = 15620.0;
+// Pulsos por revolucion del eje de salida x2
+//const float PPR_M1 = 6324.0;
+//const float PPR_M2 = 15620.0;
+// x4
+const float PPR_M1 = 12648.0;
+const float PPR_M2 = 28116.0;
 
-void isr_M1() {
+// Flancos del canal A (igual que el tuyo)
+void isr_M1_A() {
   if (digitalRead(M1_HA) != digitalRead(M1_HB)) pM1--;
   else pM1++;
 }
-void isr_M2() {
+void isr_M2_A() {
   if (digitalRead(M2_HA) != digitalRead(M2_HB)) pM2--;
+  else pM2++;
+}
+
+// Flancos del canal B: la condición va invertida
+void isr_M1_B() {
+  if (digitalRead(M1_HA) == digitalRead(M1_HB)) pM1--;
+  else pM1++;
+}
+void isr_M2_B() {
+  if (digitalRead(M2_HA) == digitalRead(M2_HB)) pM2--;
   else pM2++;
 }
 
@@ -223,8 +237,10 @@ void setup() {
   pinMode(M2_HB, INPUT_PULLUP);
 
   // Interrupciones de encoders (cuentan solas en segundo plano)
-  attachInterrupt(digitalPinToInterrupt(M1_HA), isr_M1, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(M2_HA), isr_M2, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(M1_HA), isr_M1_A, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(M1_HB), isr_M1_B, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(M2_HA), isr_M2_A, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(M2_HB), isr_M2_B, CHANGE);
 
   tNext = millis();
 }
@@ -263,6 +279,15 @@ void loop() {
       u2 = -100;
     }
 
+    // u2= 0;
+
+    // if (u1 > 20) {
+    //   u1 = 20;
+    // } else if (u1 < -20) {
+    //   u1 = -20;
+    // }
+    
+
     // 3) Aplicar
     setMotorPWM(1, u1);
     setMotorPWM(2, u2);
@@ -282,6 +307,10 @@ void loop() {
     Serial.print(u2);
     Serial.print('\t');
     Serial.println(q2);
+
+    // Serial.print(pM1);
+    // Serial.print('\t');
+    // Serial.println(q1);
     
   }
 }
