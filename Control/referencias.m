@@ -16,7 +16,7 @@ L2 = 250.0;   % mm, segundo eslabon (motor 2)
 codo = +1;    % +1 = codo hacia un lado, -1 = codo hacia el otro
 
 % --- Trayectoria ---
-Tamano       = 150;   % mm, radio base
+Tamano       = 70;   % mm, radio base
 Estilizacion = 93;    % mm, amplitud de la modulacion
 Lobulos      = 4;     % numero de lobulos (entero)
 alpha        = -135*pi/180;     % rad, rotacion de la curva
@@ -25,12 +25,12 @@ DesfaseY     = 250;     % mm, centro en Y
 vueltas      = 10;     % numero de vueltas completas (t de 0 a 2*pi*vueltas)
 
 % --- Velocidad ---
-omega = 0.5;     % rad/s: rapidez con que avanza el parametro t
+omega = 0.7;     % rad/s: rapidez con que avanza el parametro t
                  % (una vuelta tarda 2*pi/omega segundos)
 Ts    = 0.05;   % s, periodo de envio por serial (igual al lazo de 10 ms)
 
 % --- Serial ---
-usarSerial = false;     % false = solo simula y grafica (sin enviar)
+usarSerial = true;     % false = solo simula y grafica (sin enviar)
 puerto     = "/dev/ttyACM0";    % ajusta a tu puerto
 baudios    = 115200;
 

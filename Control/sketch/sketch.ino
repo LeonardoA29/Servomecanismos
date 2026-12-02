@@ -1,7 +1,28 @@
 #include "wiring_private.h"
+#include <Wire.h>
+#include <zephyr/drivers/gpio.h>
 
 // ============================================================
-//  Mapeo pin -> canal PWM de Zephyr (igual que antes)
+//  Tipo de dato de los encoders incrementales.
+//  IMPORTANTE: debe ir ANTES de la primera funcion del sketch.
+//  El IDE de Arduino genera prototipos automaticos de las funciones
+//  al inicio del archivo; si la struct se define despues, da el
+//  error "'Enc' does not name a type".
+// ============================================================
+struct Enc {
+  const struct device *portA;
+  const struct device *portB;
+  gpio_pin_t pinA, pinB;
+  uint32_t maskA, maskB;
+  bool samePort;
+  int pa, pb;                 // numeros de pin Arduino (para el modo FAST_GPIO 0)
+  volatile uint8_t st;        // ultimo estado (A<<1 | B)
+  volatile int32_t pos;       // cuentas (32 bits: lectura atomica en Cortex-M)
+  volatile uint32_t err;      // transiciones invalidas (pulsos perdidos)
+};
+
+// ============================================================
+//  Mapeo pin -> canal PWM de Zephyr
 // ============================================================
 #define PWM_DT_SPEC(n, p, i) PWM_DT_SPEC_GET_BY_IDX(n, i),
 #define PWM_PINS(n, p, i) \
@@ -21,7 +42,6 @@ size_t pwm_pin_index(pin_size_t pinNumber) {
   }
   return (size_t)-1;
 }
-
 // PWM por Zephyr: frecuencia fija en Hz, duty en % (0..100)
 const uint32_t PWM_FREQ = 1000;  // 1 kHz
 
@@ -35,87 +55,204 @@ void pwmWrite(int pin, float duty) {
 }
 
 // ============================================================
-//  Pines (sin cambios)
+//  Acceso directo a GPIO de Zephyr (para ISRs rapidas)
+//  Misma tabla que usa digitalRead() internamente, pero sin
+//  la capa extra de Arduino.
+// ============================================================
+const struct gpio_dt_spec enc_gpio[] = {
+  DT_FOREACH_PROP_ELEM_SEP(DT_PATH(zephyr_user), digital_pin_gpios,
+                           GPIO_DT_SPEC_GET_BY_IDX, (,))
+};
+
+// 1 = lectura rapida por Zephyr (recomendado)
+// 0 = usa digitalRead() (por si la opcion rapida no compila en tu placa)
+#define FAST_GPIO 1
+
+// ============================================================
+//  Pines
 // ============================================================
 // Motor 1
-int M1_Lpwm = 9;   // PWM sentido horario
-int M1_Rpwm = 10;  // PWM sentido antihorario
+int M1_Lpwm = 10;  // PWM sentido horario
+int M1_Rpwm = 9;   // PWM sentido antihorario
 
 // Motor 2
 int M2_pwm = 11;
 int M2_A1 = 12;  // antihorario
 int M2_A2 = 13;  // horario
 
-// Encoders motor 1
+// Encoders incrementales motor 1
 int M1_HA = 2;  // fase A
 int M1_HB = 7;  // fase B
-// Encoders motor 2
+
+// Encoders incrementales motor 2
 int M2_HA = 3;  // fase A
 int M2_HB = 8;  // fase B
 
 // ============================================================
-//  Encoders: conteo en segundo plano por interrupcion
+//  AS5600 por I2C (un bus por motor, misma direccion 0x36)
+//    Motor 1 -> BUS_M1 -> pines A4 (SDA) / A5 (SCL)
+//    Motor 2 -> BUS_M2 -> pines 16 / 17
+//
+//  En Zephyr los pines de cada bus I2C estan fijados por la placa
+//  (devicetree), no se pueden elegir desde el sketch. Si los pines
+//  que quieres no corresponden a Wire / Wire2, cambia solo estos
+//  dos #define por el bus que si los use.
 // ============================================================
-volatile long pM1 = 0;
-volatile long pM2 = 0;
+#define BUS_M2 Wire
+#define BUS_M1 Wire2
 
-// Pulsos por revolucion del eje de salida x2
-//const float PPR_M1 = 6324.0;
-//const float PPR_M2 = 15620.0;
-// x4
+#define I2C_FREQ 400000   // 400 kHz (el AS5600 tambien acepta 1000000)
+
+const uint8_t AS5600_ADDR = 0x36;
+const uint8_t AS5600_RAW_ANGLE_H = 0x0C;  // RAW ANGLE: 12 bits (0..4095)
+
+// Offsets (grados) para poner el cero mecanico donde quieras.
+// OJO: se calibraron con la lectura analogica; reconfirmalos con I2C.
+const float OFFSET_M1 = 0.0f;
+const float OFFSET_M2 = 14.8f;
+
+// Lee el angulo crudo (0..4095). Devuelve false si falla la comunicacion.
+bool readAS5600Raw(TwoWire &bus, uint16_t &raw) {
+  bus.beginTransmission(AS5600_ADDR);
+  bus.write(AS5600_RAW_ANGLE_H);
+  if (bus.endTransmission(false) != 0) return false;
+
+  if (bus.requestFrom((int)AS5600_ADDR, 2) != 2) return false;
+  uint8_t hi = bus.read();
+  uint8_t lo = bus.read();
+  raw = ((uint16_t)(hi & 0x0F) << 8) | lo;
+  return true;
+}
+
+// Reinicia un bus que quedo colgado (por ejemplo por ruido del motor)
+void reiniciarBus(TwoWire &bus) {
+  bus.end();
+  bus.begin();
+  bus.setClock(I2C_FREQ);
+}
+
+// Normaliza a (-180, 180]
+float wrap180(float a) {
+  while (a > 180.0f) a -= 360.0f;
+  while (a <= -180.0f) a += 360.0f;
+  return a;
+}
+
+// Angulo del eje del AS5600 en grados, con offset, envuelto a (-180,180].
+// Si la lectura falla conserva el ultimo valor valido y pone ok = false.
+// Tras 5 fallos seguidos reinicia el bus.
+float getAbsAngleDeg(int motor, bool &ok) {
+  static float last[2] = { 0.0f, 0.0f };
+  static uint8_t fallos[2] = { 0, 0 };
+  int i = (motor == 1) ? 0 : 1;
+  TwoWire &bus = (motor == 1) ? BUS_M1 : BUS_M2;
+  uint16_t raw;
+
+  ok = readAS5600Raw(bus, raw);
+  if (ok) {
+    fallos[i] = 0;
+    float deg = raw * 360.0f / 4096.0f;
+    deg -= (motor == 1) ? OFFSET_M1 : OFFSET_M2;
+    last[i] = wrap180(deg);
+  } else if (++fallos[i] >= 5) {
+    fallos[i] = 0;
+    reiniciarBus(bus);
+  }
+  return last[i];
+}
+
+// ============================================================
+//  Encoders incrementales: cuadratura x4 por interrupcion
+//
+//  - Una sola ISR por motor para los flancos de A y B.
+//  - En cada flanco se leen A y B de un solo golpe (un unico
+//    acceso al puerto si ambos pines estan en el mismo puerto),
+//    se compara con el estado anterior y una tabla da +1 / -1 / 0.
+//  - La ISR no usa float, no imprime, no toca I2C ni bloquea.
+//
+//  Convencion: secuencia (A,B) 00 -> 01 -> 11 -> 10 -> 00 = +1
+// ============================================================
+#define DEBUG_ENC 0   // 1 = imprime errM1/errM2 (transiciones saltadas) al final de la linea
+
+// Pulsos por revolucion del eje de salida (x4)
 const float PPR_M1 = 12648.0;
 const float PPR_M2 = 28116.0;
 
-// Flancos del canal A (igual que el tuyo)
-void isr_M1_A() {
-  if (digitalRead(M1_HA) != digitalRead(M1_HB)) pM1--;
-  else pM1++;
-}
-void isr_M2_A() {
-  if (digitalRead(M2_HA) != digitalRead(M2_HB)) pM2--;
-  else pM2++;
+// Indice = (estado_anterior << 2) | estado_actual, estado = (A << 1) | B
+static const int8_t QEM[16] = {
+  0, +1, -1, 0,    // anterior 00
+  -1, 0, 0, +1,    // anterior 01
+  +1, 0, 0, -1,    // anterior 10
+  0, -1, +1, 0     // anterior 11
+};
+
+// (La struct Enc esta definida al inicio del archivo, ver arriba.)
+static Enc enc1;
+static Enc enc2;
+
+static inline __attribute__((always_inline)) uint8_t leerEstado(const Enc &e) {
+#if FAST_GPIO
+  if (e.samePort) {
+    gpio_port_value_t v;
+    gpio_port_get_raw(e.portA, &v);
+    return ((v & e.maskA) ? 2 : 0) | ((v & e.maskB) ? 1 : 0);
+  }
+  return (gpio_pin_get_raw(e.portA, e.pinA) ? 2 : 0) |
+         (gpio_pin_get_raw(e.portB, e.pinB) ? 1 : 0);
+#else
+  return (digitalRead(e.pa) << 1) | digitalRead(e.pb);
+#endif
 }
 
-// Flancos del canal B: la condición va invertida
-void isr_M1_B() {
-  if (digitalRead(M1_HA) == digitalRead(M1_HB)) pM1--;
-  else pM1++;
-}
-void isr_M2_B() {
-  if (digitalRead(M2_HA) == digitalRead(M2_HB)) pM2--;
-  else pM2++;
+static inline __attribute__((always_inline)) void encISR(Enc &e) {
+  uint8_t s = leerEstado(e);
+  uint8_t prev = e.st;
+  int8_t d = QEM[(prev << 2) | s];
+  if (d == 0 && s != prev) e.err++;   // se salto un estado
+  e.pos += d;
+  e.st = s;
 }
 
-// --- Lectura del conteo de pulsos (atomica) ---
+void isr_M1() { encISR(enc1); }
+void isr_M2() { encISR(enc2); }
+
+void encInit(Enc &e, int pa, int pb) {
+  pinMode(pa, INPUT_PULLUP);
+  pinMode(pb, INPUT_PULLUP);
+  e.pa = pa;
+  e.pb = pb;
+  e.portA = enc_gpio[pa].port;
+  e.portB = enc_gpio[pb].port;
+  e.pinA = enc_gpio[pa].pin;
+  e.pinB = enc_gpio[pb].pin;
+  e.maskA = 1UL << e.pinA;
+  e.maskB = 1UL << e.pinB;
+  e.samePort = (e.portA == e.portB);
+  e.pos = 0;
+  e.err = 0;
+  e.st = leerEstado(e);
+}
+
+// Lectura de 32 bits alineada: atomica en Cortex-M, no hace falta
+// deshabilitar interrupciones (asi nunca se bloquea una ISR).
 long getEncoderCounts(int motor) {
-  noInterrupts();
-  long c = (motor == 1) ? pM1 : pM2;
-  interrupts();
-  return c;
+  return (motor == 1) ? enc1.pos : enc2.pos;
 }
 
-// --- Posicion angular en grados (eje de salida) ---
 float getAngleDeg(int motor) {
   long c = getEncoderCounts(motor);
   return c * 360.0f / ((motor == 1) ? PPR_M1 : PPR_M2);
 }
 
-// --- Posicion angular en radianes ---
 float getAngleRad(int motor) {
   return getAngleDeg(motor) * (PI / 180.0f);
 }
 
-// --- Poner el encoder en cero ---
 void resetEncoder(int motor) {
-  noInterrupts();
-  if (motor == 1) pM1 = 0;
-  else pM2 = 0;
-  interrupts();
+  if (motor == 1) enc1.pos = 0;
+  else enc2.pos = 0;
 }
 
-// --- Velocidad en grados/s ---
-// Se calcula con la diferencia respecto a la ultima vez que se llamo.
-// Llamala una vez por ciclo de control (con periodo Ts constante).
 float getSpeedDegS(int motor) {
   static float lastAngle[2] = { 0, 0 };
   static unsigned long lastT[2] = { 0, 0 };
@@ -144,10 +281,10 @@ void setMotorPWM(int motor, float pct) {
   float duty = fabsf(pct);
 
   if (motor == 1) {
-    if (pct > 0) {  // antihorario
+    if (pct > 0) {
       pwmWrite(M1_Lpwm, 0);
       pwmWrite(M1_Rpwm, duty);
-    } else if (pct < 0) {  // horario
+    } else if (pct < 0) {
       pwmWrite(M1_Rpwm, 0);
       pwmWrite(M1_Lpwm, duty);
     } else {
@@ -155,10 +292,10 @@ void setMotorPWM(int motor, float pct) {
       pwmWrite(M1_Rpwm, 0);
     }
   } else if (motor == 2) {
-    if (pct > 0) {  // antihorario
+    if (pct > 0) {
       digitalWrite(M2_A1, HIGH);
       digitalWrite(M2_A2, LOW);
-    } else if (pct < 0) {  // horario
+    } else if (pct < 0) {
       digitalWrite(M2_A1, LOW);
       digitalWrite(M2_A2, HIGH);
     } else {
@@ -177,11 +314,9 @@ void stopMotors() {
 // ============================================================
 //  Referencias por serial
 //  Formato:  ref1,ref2\n      (en grados, con punto decimal)
-//  Ejemplos: 90,180\n   |   -45.5,30\n
-//  Se lee sin bloquear: acumula caracteres hasta recibir '\n'.
 // ============================================================
-float ref1 = 0.0f;  // referencia motor 1 [grados]
-float ref2 = 0.0f;  // referencia motor 2 [grados]
+float ref1 = 0.0f;
+float ref2 = 0.0f;
 
 void leerReferencias() {
   static char buf[40];
@@ -195,7 +330,7 @@ void leerReferencias() {
       buf[n] = '\0';
       n = 0;
       char *coma = strchr(buf, ',');
-      if (coma != NULL) {  // solo acepta lineas con formato valido
+      if (coma != NULL) {
         *coma = '\0';
         ref1 = atof(buf);
         ref2 = atof(coma + 1);
@@ -204,7 +339,7 @@ void leerReferencias() {
     } else if (n < sizeof(buf) - 1) {
       buf[n++] = c;
     } else {
-      n = 0;  // linea demasiado larga: se descarta
+      n = 0;
     }
   }
 }
@@ -212,7 +347,7 @@ void leerReferencias() {
 // ============================================================
 //  Setup
 // ============================================================
-const unsigned long Ts_ms = 10;  // periodo del lazo de control
+const unsigned long Ts_ms = 10;
 unsigned long tNext = 0;
 
 void setup() {
@@ -223,8 +358,6 @@ void setup() {
   pinMode(M1_Rpwm, OUTPUT);
   analogWrite(M1_Lpwm, 0);
   analogWrite(M1_Rpwm, 0);
-  pinMode(M1_HA, INPUT_PULLUP);
-  pinMode(M1_HB, INPUT_PULLUP);
 
   // Motor 2
   pinMode(M2_pwm, OUTPUT);
@@ -233,66 +366,66 @@ void setup() {
   pinMode(M2_A2, OUTPUT);
   digitalWrite(M2_A1, LOW);
   digitalWrite(M2_A2, LOW);
-  pinMode(M2_HA, INPUT_PULLUP);
-  pinMode(M2_HB, INPUT_PULLUP);
 
-  // Interrupciones de encoders (cuentan solas en segundo plano)
-  attachInterrupt(digitalPinToInterrupt(M1_HA), isr_M1_A, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(M1_HB), isr_M1_B, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(M2_HA), isr_M2_A, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(M2_HB), isr_M2_B, CHANGE);
+  // Encoders incrementales (estado inicial leido antes de activar las ISR)
+  encInit(enc1, M1_HA, M1_HB);
+  encInit(enc2, M2_HA, M2_HB);
+
+  attachInterrupt(digitalPinToInterrupt(M1_HA), isr_M1, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(M1_HB), isr_M1, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(M2_HA), isr_M2, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(M2_HB), isr_M2, CHANGE);
+
+  // I2C: un bus por AS5600
+  BUS_M1.begin();
+  BUS_M1.setClock(I2C_FREQ);
+  BUS_M2.begin();
+  BUS_M2.setClock(I2C_FREQ);
 
   tNext = millis();
 }
 
 // ============================================================
-//  Loop: aqui va tu algoritmo de control
+//  Loop
 // ============================================================
 void loop() {
   unsigned long ahora = millis();
 
-  // Se ejecuta exactamente cada Ts_ms
   if ((long)(ahora - tNext) >= 0) {
     tNext += Ts_ms;
 
-    // 1) Leer referencias (serial) y encoders
-    leerReferencias();  // actualiza ref1 y ref2 si llego una linea completa
-    float q1 = getAngleDeg(1);
+    // 1) Referencias y sensores
+    leerReferencias();
+    float q1 = getAngleDeg(1);  // incremental
     float q2 = getAngleDeg(2);
-    // float w1 = getSpeedDegS(1);  // opcional
 
-    // 2) Calcular control (ejemplo: P simple, descomenta y ajusta)
-    float u1 = 25.0/80.0 * (ref1 - q1);
-    float u2 = 3.0 * (ref2 - q2);
-    //float u1 = 0.0;  // -100..100 (%)
-    //float u2 = 0.0;
+    // AS5600 por I2C: se lee UN motor por ciclo (alternando) para que
+    // el bus nunca ocupe mas de ~0.3 ms seguidos. Cada absoluto se
+    // actualiza a 1/(2*Ts) = 50 Hz; entre lecturas se conserva el ultimo valor.
+    static float angle_m1 = 0, angle_m2 = 0;
+    static bool ok1 = true, ok2 = true;
+    static bool turnoM1 = true;
+    if (turnoM1) angle_m1 = getAbsAngleDeg(1, ok1);
+    else         angle_m2 = getAbsAngleDeg(2, ok2);
+    turnoM1 = !turnoM1;
 
-    if (u1 > 100) {
-      u1 = 100;
-    } else if (u1 < -100) {
-      u1 = -100;
-    }
+    float angle_prom1 = angle_m1*0.8 + q1*0.2;
+    float angle_prom2 = angle_m2*0.7 + q2*0.3;
 
-    if (u2 > 100) {
-      u2 = 100;
-    } else if (u2 < -100) {
-      u2 = -100;
-    }
-
-    // u2= 0;
-
-    // if (u1 > 20) {
-    //   u1 = 20;
-    // } else if (u1 < -20) {
-    //   u1 = -20;
-    // }
+    float u1 = 25.8f / 10f * wrap180(ref1 - angle_prom1);
+    float u2 = 3.1f * wrap180(ref2 - angle_prom2);
     
+    u1 = constrain(u1, -100.0f, 100.0f);
+    u2 = constrain(u2, -100.0f, 100.0f);
+
+    // El control usa los incrementales, asi que un fallo del AS5600
+    // (ok1/ok2) NO detiene el motor; solo deja de actualizarse abs.
 
     // 3) Aplicar
     setMotorPWM(1, u1);
     setMotorPWM(2, u2);
 
-    // 4) Datos por serial: tiempo, ref2, u2, q2 (separados por tab)
+    // 4) Datos por serial (tab): t, ref1, u1, q1, abs1, | ref2, u2, q2, abs2
     Serial.print(ahora);
     Serial.print('\t');
     Serial.print(ref1);
@@ -301,16 +434,23 @@ void loop() {
     Serial.print('\t');
     Serial.print(q1);
     Serial.print('\t');
+    Serial.print(angle_m1);
+    Serial.print('\t');
     Serial.print('\t');
     Serial.print(ref2);
     Serial.print('\t');
     Serial.print(u2);
     Serial.print('\t');
-    Serial.println(q2);
-
-    // Serial.print(pM1);
-    // Serial.print('\t');
-    // Serial.println(q1);
-    
+    Serial.print(q2);
+    Serial.print('\t');
+#if DEBUG_ENC
+    Serial.print(angle_m2);
+    Serial.print('\t');
+    Serial.print(enc1.err);
+    Serial.print('\t');
+    Serial.println(enc2.err);
+#else
+    Serial.println(angle_m2);
+#endif
   }
 }
