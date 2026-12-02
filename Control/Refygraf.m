@@ -33,7 +33,7 @@ vueltas      = 10;     % numero de vueltas completas (t de 0 a 2*pi*vueltas)
 % --- Velocidad ---
 omega = 0.7;     % rad/s: rapidez con que avanza el parametro t
                  % (una vuelta tarda 2*pi/omega segundos)
-Ts    = 0.05;   % s, periodo de envio por serial
+Ts    = 0.02;   % s, periodo de envio por serial
 
 % --- Serial ---
 usarSerial = true;     % false = solo simula y grafica (sin enviar)
